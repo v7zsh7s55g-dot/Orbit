@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Орбита</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #0b0e1a; overflow: hidden;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #score {
+    position: fixed; top: 0; left: 0; right: 0; padding-top: max(18px, env(safe-area-inset-top));
+    text-align: center; color: #fff; font-size: 44px; font-weight: 700;
+    text-shadow: 0 0 18px rgba(0, 229, 255, .6); pointer-events: none;
+  }
+  .overlay {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 12px; padding: 24px;
+    color: #fff; text-align: center; background: rgba(11, 14, 26, .78);
+  }
+  .hidden { display: none !important; }
+  h1 { margin: 0; font-size: 44px; letter-spacing: 6px; text-shadow: 0 0 24px rgba(0, 229, 255, .7); }
+  .sub { opacity: .7; font-size: 15px; max-width: 280px; line-height: 1.4; }
+  .big { font-size: 64px; font-weight: 800; line-height: 1; text-shadow: 0 0 24px rgba(255, 213, 79, .6); }
+  .best { opacity: .85; font-size: 16px; }
+  button {
+    width: 240px; padding: 14px 0; border: 0; border-radius: 14px; font-size: 17px; font-weight: 600;
+    color: #0b0e1a; background: #00e5ff; box-shadow: 0 0 20px rgba(0, 229, 255, .45);
+    cursor: pointer; font-family: inherit;
+  }
+  button:active { transform: scale(.97); }
+  button.alt { background: #ffd54f; box-shadow: 0 0 20px rgba(255, 213, 79, .4); }
+  button.ghost { background: transparent; color: #fff; box-shadow: none; border: 1px solid rgba(255, 255, 255, .3); }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="score" class="hidden">0</div>
+
+<div id="menu" class="overlay">
+  <h1>ОРБИТА</h1>
+  <div class="sub" id="hello">Тап — перепрыгнуть на другую орбиту. Уворачивайся от красного, собирай звёзды.</div>
+  <div class="best" id="menuBest"></div>
+  <button id="btnPlay">Играть</button>
+  <button id="btnDaily" class="alt">Челлендж дня</button>
+</div>
+
+<div id="over" class="overlay hidden">
+  <div class="sub" id="overMode"></div>
+  <div class="big" id="overScore">0</div>
+  <div class="best" id="overBest"></div>
+  <button id="btnAgain">Ещё раз</button>
+  <button id="btnShare" class="alt">Бросить вызов другу</button>
+  <button id="btnMenu" class="ghost">В меню</button>
+</div>
+
+<script>
+/* ====== Настройки ====== */
+// Ссылка на твоего бота/игру: её получит друг в чате. Замени на свою.
+const BOT_LINK = 'https://t.me/YOUR_BOT_NAME';
+
+/* ====== Telegram ====== */
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) {
+  try {
+    tg.ready();
+    tg.expand();
+    tg.setHeaderColor('#0b0e1a');
+    tg.setBackgroundColor('#0b0e1a');
+    if (tg.disableVerticalSwipes) tg.disableVerticalSwipes();
+  } catch (e) {}
+}
+function haptic(kind) {
+  try {
+    if (!tg || !tg.HapticFeedback) return;
+    if (kind === 'error') tg.HapticFeedback.notificationOccurred('error');
+    else tg.HapticFeedback.impactOccurred(kind);
+  } catch (e) {}
+}
+
+/* ====== Хранилище ====== */
+function load(key) { try { return parseInt(localStorage.getItem(key)) || 0; } catch (e) { return 0; } }
+function save(key, v) { try { localStorage.setItem(key, String(v)); } catch (e) {} }
+function todayKey() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+const bestKey = (m) => m === 'daily' ? 'orbit_best_daily_' + todayKey() : 'orbit_best';
+
+/* ====== Генератор случайных чисел (для челленджа дня) ====== */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function hashStr(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/* ====== Холст ====== */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let W, H, cx, cy, dpr, R = [100, 180];
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cx = W / 2; cy = H / 2;
+  const m = Math.min(W, H * 0.85);
+  R = [m * 0.2, m * 0.36];
+  if (G) G.r = R[G.orbit];
+}
+window.addEventListener('resize', resize);
+
+/* ====== Состояние игры ====== */
+const STEP = 1 / 120;
+const TAU = Math.PI * 2;
+let G = null;            // текущая партия
+let mode = 'free';       // 'free' | 'daily'
+let state = 'menu';      // 'menu' | 'play' | 'over'
+let parts = [];          // частицы
+let acc = 0, lastScoreShown = -1;
+
+const el = (id) => document.getElementById(id);
+const scoreEl = el('score');
+
+function angDiff(a, b) {
+  let d = (a - b) % TAU;
+  if (d > Math.PI) d -= TAU;
+  if (d < -Math.PI) d += TAU;
+  return d;
+}
+
+function newGame(m) {
+  mode = m;
+  const seed = m === 'daily' ? hashStr('orbit-' + todayKey()) : (Math.random() * 4294967296) >>> 0;
+  G = {
+    rnd: mulberry32(seed), t: 0, ang: -Math.PI / 2, orbit: 0, r: R[0],
+    items: [], spawn: 0.8, stars: 0, score: 0, trail: [], shake: 0
+  };
+  parts = []; acc = 0; lastScoreShown = -1;
+  state = 'play';
+  el('menu').classList.add('hidden');
+  el('over').classList.add('hidden');
+  scoreEl.classList.remove('hidden');
+  scoreEl.textContent = '0';
+}
+
+function spawnItem() {
+  const rnd = G.rnd;
+  const orbit = rnd() < 0.5 ? 0 : 1;
+  const ang = G.ang + 2.2 + rnd() * 0.8;
+  const star = rnd() < 0.35;
+  const dir = rnd() < 0.5 ? 1 : -1;
+  // предметы всегда медленнее шарика, поэтому он их обгоняет и они остаются позади
+  const sp = (0.2 + rnd() * 0.5) * dir * (1 + Math.min(0.4, G.t * 0.004));
+  if (!star) {
+    // не больше 3 препятствий одновременно
+    let n = 0;
+    for (const it of G.items) if (!it.star) n++;
+    if (n >= 3) return;
+    // не даём создать «непроходимую стену» на обеих орбитах
+    for (const it of G.items) {
+      if (!it.star && it.orbit !== orbit && Math.abs(angDiff(it.ang, ang)) < 0.9) return;
+    }
+  }
+  G.items.push({ orbit, ang, sp, star, age: 0 });
+}
+
+function burst(x, y, color, n, power) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * TAU, s = (0.3 + Math.random()) * power;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, color });
+  }
+}
+
+function die() {
+  state = 'over';
+  const px = cx + Math.cos(G.ang) * G.r, py = cy + Math.sin(G.ang) * G.r;
+  burst(px, py, '#00e5ff', 40, 260);
+  G.shake = 0.4;
+  haptic('error');
+
+  const key = bestKey(mode);
+  const prev = load(key);
+  const isNew = G.score > prev;
+  if (isNew) save(key, G.score);
+
+  setTimeout(() => {
+    if (state !== 'over') return;
+    el('overMode').textContent = mode === 'daily' ? 'Челлендж дня' : 'Свободная игра';
+    el('overScore').textContent = G.score;
+    el('overBest').textContent = isNew ? '🏆 Новый рекорд!' : 'Рекорд: ' + prev;
+    el('over').classList.remove('hidden');
+    scoreEl.classList.add('hidden');
+  }, 650);
+}
+
+function step(dt) {
+  G.t += dt;
+  const speed = 1.3 + Math.min(0.9, G.t * 0.008);
+  G.ang += speed * dt;
+  G.r += (R[G.orbit] - G.r) * Math.min(1, dt * 16);
+
+  G.spawn -= dt;
+  if (G.spawn <= 0) {
+    spawnItem();
+    G.spawn = Math.max(0.9, 1.6 - G.t * 0.005) * (0.8 + G.rnd() * 0.5);
+  }
+
+  const px = cx + Math.cos(G.ang) * G.r, py = cy + Math.sin(G.ang) * G.r;
+  G.trail.push({ x: px, y: py });
+  if (G.trail.length > 28) G.trail.shift();
+
+  for (let i = G.items.length - 1; i >= 0; i--) {
+    const it = G.items[i];
+    it.ang += it.sp * dt;
+    it.age += dt;
+    // убираем предметы, которые остались позади шарика
+    if (it.age > 6 || (it.age > 1 && angDiff(it.ang, G.ang) < -0.5)) { G.items.splice(i, 1); continue; }
+    const ix = cx + Math.cos(it.ang) * R[it.orbit];
+    const iy = cy + Math.sin(it.ang) * R[it.orbit];
+    const d = Math.hypot(px - ix, py - iy);
+    if (it.star) {
+      if (d < 24) {
+        G.stars++;
+        burst(ix, iy, '#ffd54f', 14, 150);
+        haptic('light');
+        G.items.splice(i, 1);
+      }
+    } else if (d < 15) {
+      die();
+      return;
+    }
+  }
+  G.score = Math.floor(G.t * 2) + G.stars * 5;
+}
+
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.97; p.vy *= 0.97;
+    p.life -= dt * 1.6;
+    if (p.life <= 0) parts.splice(i, 1);
+  }
+  if (G && G.shake > 0) G.shake = Math.max(0, G.shake - dt);
+}
+
+/* ====== Отрисовка ====== */
+function glow(color, blur) { ctx.shadowColor = color; ctx.shadowBlur = blur; }
+function noGlow() { ctx.shadowBlur = 0; }
+
+function drawStar(x, y, r) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    const sx = x + Math.cos(a) * rad, sy = y + Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+function render(now) {
+  ctx.clearRect(0, 0, W, H);
+  const g = ctx.createRadialGradient(cx, cy, 10, cx, cy, Math.max(W, H) * 0.7);
+  g.addColorStop(0, '#141a33'); g.addColorStop(1, '#0b0e1a');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  ctx.save();
+  if (G && G.shake > 0) ctx.translate((Math.random() - 0.5) * 12 * G.shake, (Math.random() - 0.5) * 12 * G.shake);
+
+  // орбиты
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,255,255,.13)';
+  for (const r of R) { ctx.beginPath(); ctx.arc(cx, cy, r, 0, TAU); ctx.stroke(); }
+  glow('#7c4dff', 20);
+  ctx.fillStyle = '#7c4dff';
+  ctx.beginPath(); ctx.arc(cx, cy, 6, 0, TAU); ctx.fill();
+  noGlow();
+
+  if (!G || state === 'menu') {
+    // заставка в меню: точка бежит по орбитам
+    const a = now / 700;
+    glow('#00e5ff', 18);
+    ctx.fillStyle = '#00e5ff';
+    ctx.beginPath(); ctx.arc(cx + Math.cos(a) * R[1], cy + Math.sin(a) * R[1], 8, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(cx + Math.cos(-a * 1.4) * R[0], cy + Math.sin(-a * 1.4) * R[0], 8, 0, TAU); ctx.fill();
+    noGlow();
+    ctx.restore();
+    return;
+  }
+
+  // предметы
+  for (const it of G.items) {
+    const x = cx + Math.cos(it.ang) * R[it.orbit];
+    const y = cy + Math.sin(it.ang) * R[it.orbit];
+    if (it.star) {
+      glow('#ffd54f', 16); ctx.fillStyle = '#ffd54f';
+      drawStar(x, y, 12);
+    } else {
+      glow('#ff1744', 16); ctx.fillStyle = '#ff1744';
+      ctx.save(); ctx.translate(x, y); ctx.rotate(it.age * 2);
+      ctx.fillRect(-10, -10, 20, 20);
+      ctx.restore();
+    }
+  }
+  noGlow();
+
+  // игрок
+  if (state === 'play') {
+    for (let i = 0; i < G.trail.length; i++) {
+      const t = G.trail[i], k = i / G.trail.length;
+      ctx.fillStyle = 'rgba(0,229,255,' + (k * 0.45) + ')';
+      ctx.beginPath(); ctx.arc(t.x, t.y, 2 + k * 6, 0, TAU); ctx.fill();
+    }
+    const px = cx + Math.cos(G.ang) * G.r, py = cy + Math.sin(G.ang) * G.r;
+    glow('#00e5ff', 22); ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(px, py, 9, 0, TAU); ctx.fill();
+    noGlow();
+  }
+
+  // частицы
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (G.score !== lastScoreShown) { lastScoreShown = G.score; scoreEl.textContent = G.score; }
+}
+
+/* ====== Главный цикл (фиксированный шаг — одинаковый ход игры у всех) ====== */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (state === 'play') {
+    acc += dt;
+    while (acc >= STEP && state === 'play') { step(STEP); acc -= STEP; }
+  }
+  updateParts(dt);
+  render(now);
+  requestAnimationFrame(frame);
+}
+
+/* ====== Управление ====== */
+function jump() {
+  if (state !== 'play') return;
+  G.orbit ^= 1;
+  haptic('light');
+}
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); jump(); });
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown') { e.preventDefault(); jump(); }
+});
+
+function share() {
+  const text = mode === 'daily'
+    ? `🪐 Орбита, челлендж дня: ${G.score} очков! Сможешь лучше?`
+    : `🪐 Я набрал ${G.score} в «Орбите». Побей мой рекорд! 🔥`;
+  const url = 'https://t.me/share/url?url=' + encodeURIComponent(BOT_LINK) + '&text=' + encodeURIComponent(text);
+  if (tg && tg.openTelegramLink) tg.openTelegramLink(url);
+  else if (navigator.share) navigator.share({ text, url: BOT_LINK }).catch(() => {});
+  else window.open(url, '_blank');
+}
+
+function showMenu() {
+  state = 'menu';
+  el('over').classList.add('hidden');
+  scoreEl.classList.add('hidden');
+  el('menu').classList.remove('hidden');
+  el('menuBest').textContent = '🏆 Рекорд: ' + load(bestKey('free')) + '   ·   Сегодня: ' + load(bestKey('daily'));
+}
+
+el('btnPlay').onclick = () => newGame('free');
+el('btnDaily').onclick = () => newGame('daily');
+el('btnAgain').onclick = () => newGame(mode);
+el('btnShare').onclick = share;
+el('btnMenu').onclick = showMenu;
+
+/* ====== Старт ====== */
+try {
+  const u = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
+  if (u && u.first_name) el('hello').textContent = u.first_name + ', тап — прыжок между орбитами. Уворачивайся от красного, собирай звёзды.';
+} catch (e) {}
+resize();
+showMenu();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
